@@ -105,9 +105,9 @@ export function determineRouting(payload: ReportPayload): RoutingResult {
   };
 }
 
-export function retrieveKnowledge(payload: ReportPayload): { laws: ScoredChunk[]; solutions: ScoredChunk[] } {
-  const db = getDb();
-  const rows = db.prepare("SELECT * FROM knowledge_chunks").all() as unknown as KnowledgeChunk[];
+export async function retrieveKnowledge(payload: ReportPayload): Promise<{ laws: ScoredChunk[]; solutions: ScoredChunk[] }> {
+  const db = await getDb();
+  const rows = await db.all<KnowledgeChunk>("SELECT * FROM knowledge_chunks");
 
   const queryText = [
     payload.lokasiDetail,
@@ -236,7 +236,7 @@ ${contextDocs}
 
 Buat ringkasan analisis singkat (maksimal 3 paragraf pendek).`;
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(process.env.GEMINI_MODEL || "gemini-2.5-flash")}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

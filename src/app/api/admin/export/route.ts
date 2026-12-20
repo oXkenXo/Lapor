@@ -9,8 +9,8 @@ export async function GET(req: NextRequest) {
   if (!admin) {
     return NextResponse.json({ error: "Akses ditolak." }, { status: 401 });
   }
-  const db = getDb();
-  const rows = db.prepare("SELECT * FROM reports ORDER BY id DESC").all() as unknown as ReportRow[];
+  const db = await getDb();
+  const rows = await db.all<ReportRow>("SELECT * FROM reports ORDER BY id DESC");
   const headers = [
     "Kode Tiket", "Tanggal Lapor", "Waktu Kejadian", "Kendaraan", "Area",
     "Lokasi", "Nominal", "Karcis", "Pembayaran", "Nama QRIS", "Ancaman", "Status", "Tujuan Penerusan",

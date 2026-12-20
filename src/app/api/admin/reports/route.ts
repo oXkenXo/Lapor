@@ -9,7 +9,7 @@ export async function GET(req: NextRequest) {
   if (!admin) {
     return NextResponse.json({ error: "Akses ditolak. Silakan login admin." }, { status: 401 });
   }
-  const db = getDb();
-  const reports = db.prepare("SELECT * FROM reports ORDER BY id DESC").all();
+  const db = await getDb();
+  const reports = await db.all("SELECT * FROM reports ORDER BY id DESC");
   return NextResponse.json({ admin, reports });
 }

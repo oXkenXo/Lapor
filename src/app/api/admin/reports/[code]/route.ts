@@ -20,10 +20,8 @@ export async function PATCH(
     adminNote?: string;
   };
 
-  const db = getDb();
-  const existing = db.prepare("SELECT * FROM reports WHERE UPPER(code) = ?").get(clean) as
-    | ReportRow
-    | undefined;
+  const db = await getDb();
+  const existing = await db.get<ReportRow>("SELECT * FROM reports WHERE UPPER(code) = ?", clean);
   if (!existing) {
     return NextResponse.json({ error: "Tiket tidak ditemukan." }, { status: 404 });
   }
@@ -36,15 +34,16 @@ export async function PATCH(
       ? adminNote.trim()
       : `Status diperbarui menjadi "${newStatus}" dengan tujuan penerusan: ${newDest} (${now}).`;
 
-  db.prepare("UPDATE reports SET status = ?, destination = ?, admin_note = ? WHERE code = ?").run(
+  await db.run(
+    "UPDATE reports SET status = ?, destination = ?, admin_note = ? WHERE code = ?",
     newStatus,
     newDest,
     newNote,
     existing.code
   );
-  db.prepare(
-    "INSERT INTO report_logs (report_code, status, destination, note, updated_by, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-  ).run(existing.code, newStatus, newDest, newNote, admin.username, now);
+  await db.run(
+    "INSERT INTO report_logs (report_code, status, destination, note, updated_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    existing.code, newStatus, newDest, newNote, admin.username, now);
 
   return NextResponse.json({ ok: true, code: existing.code, status: newStatus, destination: newDest });
 }

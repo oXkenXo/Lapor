@@ -18,7 +18,7 @@ export async function POST(req: NextRequest) {
     }
 
     const routing = determineRouting(payload);
-    const retrieved = retrieveKnowledge(payload);
+    const retrieved = await retrieveKnowledge(payload);
     const apiKey = payload.geminiApiKey || process.env.GEMINI_API_KEY || "";
     let summary = buildLocalSummary(payload, routing);
     let usedGemini = false;

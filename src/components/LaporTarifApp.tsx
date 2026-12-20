@@ -285,11 +285,34 @@ export default function LaporTarifApp() {
       return;
     }
     const reader = new FileReader();
-    reader.onload = () => {
-      setPhotoDataUrl(String(reader.result || ""));
-      setPhotoLabel(`${file.name} (${Math.round(file.size / 1024)} KB)`);
+    reader.onload = async () => {
+      const original = String(reader.result || "");
+      // Perkecil foto (maks. 1600 px, JPEG) agar muat di batas request server (Vercel ±4,5 MB).
+      const compressed = await compressImage(original).catch(() => original);
+      const kb = Math.round((compressed.length * 3) / 4 / 1024);
+      setPhotoDataUrl(compressed);
+      setPhotoLabel(`${file.name} (${kb} KB)`);
     };
     reader.readAsDataURL(file);
+  }
+
+  function compressImage(dataUrl: string, maxSide = 1600, quality = 0.82): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return reject(new Error("canvas"));
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const out = canvas.toDataURL("image/jpeg", quality);
+        resolve(out.length < dataUrl.length ? out : dataUrl);
+      };
+      img.onerror = reject;
+      img.src = dataUrl;
+    });
   }
 
   async function lookupTicket(codeToFind: string) {

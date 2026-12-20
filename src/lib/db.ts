@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import { createClient, type Client, type ResultSet } from "@libsql/client";
+import { put } from "@vercel/blob";
 
 export const DATA_DIR = path.join(process.cwd(), "data");
 export const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
@@ -158,17 +159,56 @@ const SEED_KB: KnowledgeChunk[] = [
   },
 ];
 
-let cachedDb: DatabaseSync | null = null;
+type SqlArg = string | number | null;
 
-export function getDb(): DatabaseSync {
-  if (cachedDb) return cachedDb;
+/**
+ * Lapisan database tipis di atas libSQL.
+ * - Di Vercel: pakai Turso (TURSO_DATABASE_URL + TURSO_AUTH_TOKEN).
+ * - Di laptop/Tailscale tanpa env Turso: pakai file lokal data/laportarif.db seperti sebelumnya.
+ */
+export interface Db {
+  get<T = Record<string, unknown>>(sql: string, ...args: SqlArg[]): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, ...args: SqlArg[]): Promise<T[]>;
+  run(sql: string, ...args: SqlArg[]): Promise<void>;
+}
 
+function toPlain(rs: ResultSet): Record<string, unknown>[] {
+  return rs.rows.map((row) => Object.fromEntries(rs.columns.map((col, i) => [col, row[i]])));
+}
+
+function createLibsqlClient(): Client {
+  const url = process.env.TURSO_DATABASE_URL;
+  if (url) {
+    return createClient({ url, authToken: process.env.TURSO_AUTH_TOKEN });
+  }
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  const db = new DatabaseSync(path.join(DATA_DIR, "laportarif.db"));
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA foreign_keys = ON;");
+  return createClient({ url: "file:" + path.join(DATA_DIR, "laportarif.db").replace(/\\/g, "/") });
+}
 
-  db.exec(`
+function wrap(client: Client): Db {
+  return {
+    async get<T>(sql: string, ...args: SqlArg[]) {
+      const rs = await client.execute({ sql, args });
+      return toPlain(rs)[0] as T | undefined;
+    },
+    async all<T>(sql: string, ...args: SqlArg[]) {
+      const rs = await client.execute({ sql, args });
+      return toPlain(rs) as T[];
+    },
+    async run(sql: string, ...args: SqlArg[]) {
+      await client.execute({ sql, args });
+    },
+  };
+}
+
+async function initDb(client: Client): Promise<Db> {
+  const db = wrap(client);
+  if (!process.env.TURSO_DATABASE_URL) {
+    await client.execute("PRAGMA journal_mode = WAL;");
+  }
+  await client.execute("PRAGMA foreign_keys = ON;");
+
+  await client.executeMultiple(`
     CREATE TABLE IF NOT EXISTS admins (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT UNIQUE NOT NULL,
@@ -226,80 +266,122 @@ export function getDb(): DatabaseSync {
     );
   `);
 
-  const adminCount = Number((db.prepare("SELECT COUNT(*) AS c FROM admins").get() as { c: number }).c);
+  const adminCount = Number((await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM admins"))?.c ?? 0);
   if (adminCount === 0) {
-    const ins = db.prepare(
-      "INSERT INTO admins (username, display_name, password_hash, created_at) VALUES (?, ?, ?, ?)"
-    );
     const now = formatNow();
-    ins.run("admin1", "Admin 1 (Tim Riset)", hashPassword(process.env.ADMIN1_PASS || "telkom2026"), now);
-    ins.run("admin2", "Admin 2 (BEM / Advokasi)", hashPassword(process.env.ADMIN2_PASS || "telkom2026"), now);
+    await client.batch(
+      [
+        {
+          sql: "INSERT OR IGNORE INTO admins (username, display_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+          args: ["admin1", "Admin 1 (Tim Riset)", hashPassword(process.env.ADMIN1_PASS || "telkom2026"), now],
+        },
+        {
+          sql: "INSERT OR IGNORE INTO admins (username, display_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+          args: ["admin2", "Admin 2 (BEM / Advokasi)", hashPassword(process.env.ADMIN2_PASS || "telkom2026"), now],
+        },
+      ],
+      "write"
+    );
   }
 
-  const upsertKb = db.prepare(`
-    INSERT INTO knowledge_chunks (id, category, code, title, summary, keywords)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      category=excluded.category, code=excluded.code, title=excluded.title,
-      summary=excluded.summary, keywords=excluded.keywords
-  `);
-  for (const item of SEED_KB) {
-    upsertKb.run(item.id, item.category, item.code, item.title, item.summary, item.keywords);
-  }
+  await client.batch(
+    SEED_KB.map((item) => ({
+      sql: `
+        INSERT INTO knowledge_chunks (id, category, code, title, summary, keywords)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          category=excluded.category, code=excluded.code, title=excluded.title,
+          summary=excluded.summary, keywords=excluded.keywords
+      `,
+      args: [item.id, item.category, item.code, item.title, item.summary, item.keywords],
+    })),
+    "write"
+  );
 
-  const reportCount = Number((db.prepare("SELECT COUNT(*) AS c FROM reports").get() as { c: number }).c);
+  const reportCount = Number((await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM reports"))?.c ?? 0);
   if (reportCount === 0) {
-    const insertReport = db.prepare(`
-      INSERT INTO reports (
+    const insertReport = `
+      INSERT OR IGNORE INTO reports (
         code, created_at, is_anonymous, reporter_name, reporter_role, reporter_nim, reporter_faculty, reporter_contact,
         incident_datetime, vehicle_type, lokasi_kategori, lokasi_detail, nominal, karcis, pembayaran, qris_recipient,
         atribut, ancaman, kronologi, photo_filename, rag_summary, status, destination, admin_note
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    const insertLog = db.prepare(`
+    `;
+    const insertLog = `
       INSERT INTO report_logs (report_code, status, destination, note, updated_by, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
-    `);
+    `;
 
-    insertReport.run(
-      "LP-2026-001", "10 Des 2026, 18:15", 1, "", "Warga Umum / Pengunjung", "", "Bandung", "",
-      "2026-12-10 17:45", "motor", "luar-kampus", "Area ruko & warung makan tepi jalan, Bandung", 2000,
-      "tidak-ada", "tunai", "", "tanpa-atribut", "tidak",
-      "Selesai makan sore di warung tepi jalan, langsung ditagih Rp2.000 tanpa diberi karcis dan petugas tidak memakai kartu identitas resmi.",
-      "", "Masuk ranah Perda Parkir (A5–A6) karena tidak ada unsur kekerasan/ancaman.",
-      "Diteruskan", "SP4N-LAPOR! & Dishub Daerah",
-      "Laporan sudah diverifikasi dan dimasukkan ke rekap anonim untuk diteruskan ke SP4N-LAPOR! serta Dishub daerah setempat."
+    await client.batch(
+      [
+        {
+          sql: insertReport,
+          args: [
+            "LP-2026-001", "10 Des 2026, 18:15", 1, "", "Warga Umum / Pengunjung", "", "Bandung", "",
+            "2026-12-10 17:45", "motor", "luar-kampus", "Area ruko & warung makan tepi jalan, Bandung", 2000,
+            "tidak-ada", "tunai", "", "tanpa-atribut", "tidak",
+            "Selesai makan sore di warung tepi jalan, langsung ditagih Rp2.000 tanpa diberi karcis dan petugas tidak memakai kartu identitas resmi.",
+            "", "Masuk ranah Perda Parkir (A5–A6) karena tidak ada unsur kekerasan/ancaman.",
+            "Diteruskan", "SP4N-LAPOR! & Dishub Daerah",
+            "Laporan sudah diverifikasi dan dimasukkan ke rekap anonim untuk diteruskan ke SP4N-LAPOR! serta Dishub daerah setempat.",
+          ],
+        },
+        { sql: insertLog, args: ["LP-2026-001", "Diterima", "SP4N-LAPOR! & Dishub Daerah", "Laporan masuk secara anonim.", "Sistem", "10 Des 2026, 18:15"] },
+        { sql: insertLog, args: ["LP-2026-001", "Diteruskan", "SP4N-LAPOR! & Dishub Daerah", "Dimasukkan ke rekap advokasi untuk SP4N-LAPOR! & Dishub daerah setempat.", "admin1", "11 Des 2026, 08:10"] },
+        {
+          sql: insertReport,
+          args: [
+            "LP-2026-002", "11 Des 2026, 09:40", 0, "Pelapor Demo (Dirahasiakan)", "Warga Umum / Pengunjung",
+            "", "Surabaya", "0812-xxxx-xxxx",
+            "2026-12-11 09:15", "motor", "luar-kampus", "Deretan ruko pertokoan tepi jalan, Surabaya", 2000,
+            "tidak-ada", "qris-pribadi", "Nama Perorangan (bukan dinas)", "rompi-saja", "tidak",
+            "Juru parkir memakai rompi hijau neon dan menawarkan QRIS di dada, namun saat di-scan nama penerimanya adalah nama perorangan, bukan dinas/pemda.",
+            "", "Indikasi QRIS pribadi & tanpa karcis resmi. Masuk ranah Perda Parkir (A5–A6).",
+            "Diverifikasi Admin", "SP4N-LAPOR! & Dishub Daerah",
+            "Sedang diverifikasi oleh admin sebelum diteruskan ke kanal resmi.",
+          ],
+        },
+        { sql: insertLog, args: ["LP-2026-002", "Diterima", "SP4N-LAPOR! & Dishub Daerah", "Laporan masuk dengan identitas terverifikasi (privat).", "Sistem", "11 Des 2026, 09:40"] },
+        { sql: insertLog, args: ["LP-2026-002", "Diverifikasi Admin", "SP4N-LAPOR! & Dishub Daerah", "Bukti QRIS pribadi sedang dicocokkan sebelum penerusan.", "admin2", "11 Des 2026, 10:05"] },
+      ],
+      "write"
     );
-    insertLog.run("LP-2026-001", "Diterima", "SP4N-LAPOR! & Dishub Daerah", "Laporan masuk secara anonim.", "Sistem", "10 Des 2026, 18:15");
-    insertLog.run("LP-2026-001", "Diteruskan", "SP4N-LAPOR! & Dishub Daerah", "Dimasukkan ke rekap advokasi untuk SP4N-LAPOR! & Dishub daerah setempat.", "admin1", "11 Des 2026, 08:10");
-
-    insertReport.run(
-      "LP-2026-002", "11 Des 2026, 09:40", 0, "Pelapor Demo (Dirahasiakan)", "Warga Umum / Pengunjung",
-      "", "Surabaya", "0812-xxxx-xxxx",
-      "2026-12-11 09:15", "motor", "luar-kampus", "Deretan ruko pertokoan tepi jalan, Surabaya", 2000,
-      "tidak-ada", "qris-pribadi", "Nama Perorangan (bukan dinas)", "rompi-saja", "tidak",
-      "Juru parkir memakai rompi hijau neon dan menawarkan QRIS di dada, namun saat di-scan nama penerimanya adalah nama perorangan, bukan dinas/pemda.",
-      "", "Indikasi QRIS pribadi & tanpa karcis resmi. Masuk ranah Perda Parkir (A5–A6).",
-      "Diverifikasi Admin", "SP4N-LAPOR! & Dishub Daerah",
-      "Sedang diverifikasi oleh admin sebelum diteruskan ke kanal resmi."
-    );
-    insertLog.run("LP-2026-002", "Diterima", "SP4N-LAPOR! & Dishub Daerah", "Laporan masuk dengan identitas terverifikasi (privat).", "Sistem", "11 Des 2026, 09:40");
-    insertLog.run("LP-2026-002", "Diverifikasi Admin", "SP4N-LAPOR! & Dishub Daerah", "Bukti QRIS pribadi sedang dicocokkan sebelum penerusan.", "admin2", "11 Des 2026, 10:05");
   }
 
-  cachedDb = db;
   return db;
 }
 
-export function saveBase64Photo(dataUrl: string | undefined, ticketCode: string): string {
+let dbPromise: Promise<Db> | null = null;
+
+export function getDb(): Promise<Db> {
+  if (!dbPromise) {
+    dbPromise = initDb(createLibsqlClient()).catch((err) => {
+      dbPromise = null;
+      throw err;
+    });
+  }
+  return dbPromise;
+}
+
+/** true bila foto disimpan di Vercel Blob (private), false bila di folder data/uploads lokal. */
+export const useBlobStorage = () => Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+
+export async function saveBase64Photo(dataUrl: string | undefined, ticketCode: string): Promise<string> {
   if (!dataUrl || typeof dataUrl !== "string") return "";
   const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
   if (!match) return "";
   const ext = match[1] === "jpeg" ? "jpg" : match[1];
   const buf = Buffer.from(match[2], "base64");
   if (buf.length > 5 * 1024 * 1024) return "";
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
   const safeName = `${ticketCode.replace(/[^A-Z0-9-]/gi, "")}_${Date.now()}.${ext}`;
+
+  if (useBlobStorage()) {
+    const contentType = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
+    const blob = await put(safeName, buf, { access: "private", addRandomSuffix: true, contentType });
+    return blob.pathname;
+  }
+
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
   fs.writeFileSync(path.join(UPLOADS_DIR, safeName), buf);
   return safeName;
 }

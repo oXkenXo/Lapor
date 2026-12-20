@@ -18,9 +18,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Titik lokasi dan kronologi wajib diisi." }, { status: 400 });
     }
 
-    const db = getDb();
+    const db = await getDb();
     const routing = determineRouting(payload);
-    const retrieved = retrieveKnowledge(payload);
+    const retrieved = await retrieveKnowledge(payload);
     const apiKey = payload.geminiApiKey || process.env.GEMINI_API_KEY || "";
     let summary = buildLocalSummary(payload, routing);
     let usedGemini = false;
@@ -34,21 +34,21 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const count = Number((db.prepare("SELECT COUNT(*) AS c FROM reports").get() as { c: number }).c);
+    const count = Number((await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM reports"))?.c ?? 0);
     const code = `LP-2026-${String(count + 1).padStart(3, "0")}`;
     const createdAt = formatNow();
-    const photoFilename = saveBase64Photo(payload.photoDataUrl, code);
+    const photoFilename = await saveBase64Photo(payload.photoDataUrl, code);
     const isAnon = payload.isAnonymous !== false ? 1 : 0;
     const initialNote =
-      "Laporan diterima dan tersimpan di database SQLite. Menunggu verifikasi admin (maks. 2 petugas) sebelum diteruskan ke instansi berwenang.";
+      "Laporan diterima dan tersimpan di database. Menunggu verifikasi admin (maks. 2 petugas) sebelum diteruskan ke instansi berwenang.";
 
-    db.prepare(`
+    await db.run(`
       INSERT INTO reports (
         code, created_at, is_anonymous, reporter_name, reporter_role, reporter_nim, reporter_faculty, reporter_contact,
         incident_datetime, vehicle_type, lokasi_kategori, lokasi_detail, nominal, karcis, pembayaran, qris_recipient,
         atribut, ancaman, kronologi, photo_filename, rag_summary, status, destination, admin_note
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    `,
       code,
       createdAt,
       isAnon,
@@ -75,10 +75,10 @@ export async function POST(req: NextRequest) {
       initialNote
     );
 
-    db.prepare(`
+    await db.run(`
       INSERT INTO report_logs (report_code, status, destination, note, updated_by, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).run(code, "Diterima", routing.shortName, initialNote, "Sistem", createdAt);
+    `, code, "Diterima", routing.shortName, initialNote, "Sistem", createdAt);
 
     const webhookUrl = process.env.WEBHOOK_URL;
     if (webhookUrl) {
