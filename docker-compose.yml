@@ -1,0 +1,16 @@
+services:
+  laportarif:
+    build: .
+    container_name: laportarif-next
+    restart: unless-stopped
+    ports:
+      - "3080:3080"
+    environment:
+      - PORT=3080
+      - ADMIN_SECRET=ganti-dengan-secret-panjang-acak
+      - ADMIN1_PASS=telkom2026
+      - ADMIN2_PASS=telkom2026
+      - GEMINI_API_KEY=
+      - WEBHOOK_URL=
+    volumes:
+      - ./data:/app/data
